@@ -6,23 +6,34 @@ use anyhow::{Context, Result};
 use netlink_sys::{AsyncSocket, AsyncSocketExt, TokioSocket, protocols::NETLINK_ROUTE};
 use tokio::signal;
 
-/// RTNLGRP_IPV6_IFADDR multicast group — kernel notifies on any IPv6 address add/remove.
+/// RTNLGRP_IPV6_IFADDR multicast group — kernel notifies on IPv6 address changes.
 const RTNLGRP_IPV6_IFADDR: u32 = 9;
+
+// Linux IPv6 address flags from <linux/if_addr.h>.
+const IFA_F_TEMPORARY: u32 = 0x01;
+const IFA_F_DADFAILED: u32 = 0x08;
+const IFA_F_DEPRECATED: u32 = 0x20;
+const IFA_F_TENTATIVE: u32 = 0x40;
+const IFA_F_UNUSABLE: u32 = IFA_F_TEMPORARY | IFA_F_DADFAILED | IFA_F_DEPRECATED | IFA_F_TENTATIVE;
+const SCOPE_GLOBAL: u8 = 0x00;
 
 /// Parses IPv6 addresses from /proc/net/if_inet6 content.
 ///
 /// The format is: address device_index prefix_len scope flags interface_name
 ///
-/// Only returns addresses where:
+/// Returns the first address where:
 /// - scope is 0x00 (global)
-/// - IFA_F_TEMPORARY flag (0x01) is NOT set
+/// - the interface matches `interface_filter`, if supplied
+/// - none of `IFA_F_TEMPORARY`, `IFA_F_DADFAILED`, `IFA_F_DEPRECATED`, or
+///   `IFA_F_TENTATIVE` are set
+///
+/// The flags field is parsed as u32 even though the kernel currently
+/// reports only the low 8 bits of the IFA_F_* values, so an address is
+/// rejected based on its real flag bits rather than a truncated value.
 pub fn parse_ipv6_from_proc_content(
     content: &str,
     interface_filter: Option<&str>,
 ) -> Result<Ipv6Addr> {
-    const IFA_F_TEMPORARY: u8 = 0x01;
-    const SCOPE_GLOBAL: u8 = 0x00;
-
     for line in content.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 6 {
@@ -31,14 +42,16 @@ pub fn parse_ipv6_from_proc_content(
 
         let addr_hex = parts[0];
         let scope = u8::from_str_radix(parts[3], 16).unwrap_or(0xff);
-        let flags = u8::from_str_radix(parts[4], 16).unwrap_or(0);
+        let Ok(flags) = u32::from_str_radix(parts[4], 16) else {
+            continue;
+        };
         let iface = parts[5];
 
-        // Filter by interface if specified
-        if let Some(filter) = interface_filter {
-            if iface != filter {
-                continue;
-            }
+        // Filter by interface if specified.
+        if let Some(filter) = interface_filter
+            && iface != filter
+        {
+            continue;
         }
 
         // Check for global scope
@@ -46,8 +59,8 @@ pub fn parse_ipv6_from_proc_content(
             continue;
         }
 
-        // Exclude temporary addresses (privacy extensions)
-        if flags & IFA_F_TEMPORARY != 0 {
+        // Exclude temporary and unusable transitional addresses.
+        if flags & IFA_F_UNUSABLE != 0 {
             continue;
         }
 
@@ -74,21 +87,22 @@ pub fn parse_ipv6_from_proc_content(
         }
 
         let addr = Ipv6Addr::from(segments);
-        tracing::debug!("Found global IPv6 address {addr} on interface {iface}");
+        tracing::debug!("Found usable global IPv6 address {addr} on interface {iface}");
         return Ok(addr);
     }
 
     Err(anyhow::anyhow!(
-        "No suitable global non-temporary IPv6 address found{}",
+        "No usable global IPv6 address found{}",
         interface_filter
             .map(|i| format!(" on interface {i}"))
             .unwrap_or_default()
     ))
 }
 
-/// Finds a global, non-temporary IPv6 address from local network interfaces.
+/// Finds a usable global IPv6 address from local network interfaces.
 ///
-/// Reads from the given if_inet6 path and parses the content to find suitable addresses.
+/// Reads from the given if_inet6 path and selects an address that is neither temporary,
+/// deprecated, tentative, nor DAD-failed.
 pub fn find_local_ipv6(if_inet6_path: &str, interface_filter: Option<&str>) -> Result<Ipv6Addr> {
     let content = fs::read_to_string(if_inet6_path)
         .with_context(|| format!("Failed to read {if_inet6_path}"))?;
@@ -96,6 +110,9 @@ pub fn find_local_ipv6(if_inet6_path: &str, interface_filter: Option<&str>) -> R
 }
 
 /// Monitors IPv6 address changes via netlink and writes the if_inet6 file on each change.
+///
+/// `RTNLGRP_IPV6_IFADDR` includes RTM_NEWADDR state updates such as a preferred
+/// address becoming deprecated, in addition to address additions and removals.
 pub async fn run_ipv6_mode(output_path: PathBuf, signal_command: String) -> Result<()> {
     tracing::info!("Starting ipv6 mode, writing to {}", output_path.display());
 
@@ -137,8 +154,8 @@ pub async fn run_ipv6_mode(output_path: PathBuf, signal_command: String) -> Resu
 }
 
 fn write_if_inet6(output_path: &Path) -> Result<()> {
-    let content = fs::read_to_string("/proc/net/if_inet6")
-        .context("Failed to read /proc/net/if_inet6")?;
+    let content =
+        fs::read_to_string("/proc/net/if_inet6").context("Failed to read /proc/net/if_inet6")?;
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent).context("Failed to create output directory")?;
     }
@@ -190,13 +207,55 @@ mod tests {
 
     #[test]
     fn test_parse_ipv6_from_proc_content_excludes_temporary() {
-        let content = "20010db8000000000000000000000001 01 40 00 81 eth0\n\
+        // The kernel reports a temporary privacy address with flags 0x01
+        // (IFA_F_TEMPORARY).
+        let content = "20010db8000000000000000000000001 01 40 00 01 eth0\n\
                        20010db8000000000000000000000002 01 40 00 80 eth0";
 
         let result = parse_ipv6_from_proc_content(content, None);
         assert!(result.is_ok());
         let addr = result.unwrap();
         assert_eq!(addr.to_string(), "2001:db8::2");
+    }
+
+    #[test]
+    fn test_parse_ipv6_from_proc_content_excludes_deprecated() {
+        // The kernel reports a deprecated SLAAC address with flags 0x20
+        // (IFA_F_DEPRECATED) and a usable SLAAC address with 0x00.
+        // The deprecated address is listed first and must not be selected.
+        let content = "20010db8000000000000000000000001 01 40 00 20 eth0\n\
+                       20010db8000000000000000000000002 01 40 00 00 eth0";
+
+        let result = parse_ipv6_from_proc_content(content, None);
+        assert_eq!(result.unwrap().to_string(), "2001:db8::2");
+    }
+
+    #[test]
+    fn test_parse_ipv6_from_proc_content_excludes_tentative() {
+        let content = "20010db8000000000000000000000001 01 40 00 40 eth0\n\
+                       20010db8000000000000000000000002 01 40 00 80 eth0";
+
+        let result = parse_ipv6_from_proc_content(content, None);
+        assert_eq!(result.unwrap().to_string(), "2001:db8::2");
+    }
+
+    #[test]
+    fn test_parse_ipv6_from_proc_content_excludes_dad_failed() {
+        let content = "20010db8000000000000000000000001 01 40 00 08 eth0\n\
+                       20010db8000000000000000000000002 01 40 00 80 eth0";
+
+        let result = parse_ipv6_from_proc_content(content, None);
+        assert_eq!(result.unwrap().to_string(), "2001:db8::2");
+    }
+
+    #[test]
+    fn test_parse_ipv6_from_proc_content_excludes_deprecated_flag_combinations() {
+        // 0xa0 is IFA_F_DEPRECATED | IFA_F_PERMANENT.
+        let content = "20010db8000000000000000000000001 01 40 00 a0 eth0\n\
+                       20010db8000000000000000000000002 01 40 00 80 eth0";
+
+        let result = parse_ipv6_from_proc_content(content, None);
+        assert_eq!(result.unwrap().to_string(), "2001:db8::2");
     }
 
     #[test]
@@ -217,10 +276,28 @@ mod tests {
 
         let result = parse_ipv6_from_proc_content(content, None);
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("No suitable global non-temporary IPv6 address found"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("No usable global IPv6 address found")
+        );
+    }
+
+    #[test]
+    fn test_parse_ipv6_from_proc_content_errors_when_all_global_addresses_are_unusable() {
+        let content = "20010db8000000000000000000000001 01 40 00 20 eth0\n\
+                       20010db8000000000000000000000002 01 40 00 40 eth0\n\
+                       20010db8000000000000000000000003 01 40 00 08 eth0";
+
+        let result = parse_ipv6_from_proc_content(content, None);
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("No usable global IPv6 address found")
+        );
     }
 
     #[test]
@@ -229,10 +306,12 @@ mod tests {
 
         let result = parse_ipv6_from_proc_content(content, None);
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("No suitable global non-temporary IPv6 address found"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("No usable global IPv6 address found")
+        );
     }
 
     #[test]
@@ -252,9 +331,11 @@ mod tests {
 
         let result = parse_ipv6_from_proc_content(content, Some("eth1"));
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("No suitable global non-temporary IPv6 address found on interface eth1"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("No usable global IPv6 address found on interface eth1")
+        );
     }
 }

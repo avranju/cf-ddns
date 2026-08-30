@@ -74,7 +74,7 @@ Options:
 | Field | Default | Description |
 |---|---|---|
 | `poll_interval_secs` | `300` | How often to check for IP changes |
-| `interface` | *(first global non-temporary address found)* | Network interface to read the IPv6 address from |
+| `interface` | *(first usable global address found)* | Network interface to read the IPv6 address from. Temporary, deprecated, tentative, and DAD-failed addresses are excluded. |
 | `if_inet6_path` | `/proc/net/if_inet6` | Path to read interface IPv6 addresses from. Override this when running in Docker (see [Deployment](#deployment)) |
 
 ### `cloudflare`

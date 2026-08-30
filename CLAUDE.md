@@ -22,7 +22,7 @@ The application runs in a polling loop using `tokio::select!` to handle:
 
 ### Core Flow (`run_once`)
 
-1. Reads global, non-temporary IPv6 address from `/proc/net/if_inet6`
+1. Reads a usable global IPv6 address from `/proc/net/if_inet6` (excluding temporary, deprecated, tentative, and DAD-failed addresses)
 2. Compares against cached IPs for each configured service
 3. Updates Cloudflare DNS AAAA records if changed
 4. Updates UniFi traffic matching lists if configured and changed

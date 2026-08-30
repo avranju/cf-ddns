@@ -25,7 +25,7 @@ pub struct Config {
     #[serde(default = "default_poll_interval")]
     pub poll_interval_secs: u64,
     /// Optional network interface name to get IPv6 address from.
-    /// If not specified, uses the first global non-temporary IPv6 address found.
+    /// If not specified, uses the first usable global IPv6 address found.
     pub interface: Option<String>,
     /// Path to read the if_inet6 file from. Defaults to /proc/net/if_inet6.
     /// Override when the file is volume-mounted into the container at a different path.
@@ -119,8 +119,7 @@ fn default_if_inet6_path() -> String {
 pub async fn run_ddns_mode(config_path: PathBuf) -> Result<()> {
     let file = File::open(&config_path).context("Failed to open config file")?;
     let reader = BufReader::new(file);
-    let config: Config =
-        serde_json::from_reader(reader).context("Failed to parse config file")?;
+    let config: Config = serde_json::from_reader(reader).context("Failed to parse config file")?;
 
     let cf_clients = build_cf_clients(&config)?;
 
@@ -231,7 +230,10 @@ pub async fn run_once(
                 update_cf_record(zone_config, record, cf_client, ip, cf_cache).await?;
                 tracing::info!("Updated Cloudflare IP for {} to {ip}", record.domain_name);
             } else {
-                tracing::info!("Cloudflare IP {ip} for {} has not changed", record.domain_name);
+                tracing::info!(
+                    "Cloudflare IP {ip} for {} has not changed",
+                    record.domain_name
+                );
             }
         }
     }
@@ -418,8 +420,10 @@ async fn kick_unifi_firewall_policy(
 
     // Update the description with a timestamp
     let now = Local::now();
-    policy["description"] =
-        serde_json::json!(format!("Trigger re-eval - {}.", now.format("%d-%b-%Y, %H:%M")));
+    policy["description"] = serde_json::json!(format!(
+        "Trigger re-eval - {}.",
+        now.format("%d-%b-%Y, %H:%M")
+    ));
 
     // Strip read-only fields the PUT endpoint does not accept
     if let Some(obj) = policy.as_object_mut() {

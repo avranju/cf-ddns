@@ -51,7 +51,10 @@ async fn main() -> Result<()> {
 
     match args.command {
         Command::Ddns { config } => run_ddns_mode(config).await?,
-        Command::Ipv6 { output_path, signal_command } => run_ipv6_mode(output_path, signal_command).await?,
+        Command::Ipv6 {
+            output_path,
+            signal_command,
+        } => run_ipv6_mode(output_path, signal_command).await?,
     }
 
     Ok(())
