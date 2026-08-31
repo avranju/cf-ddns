@@ -35,6 +35,11 @@ enum Command {
         /// Shell command to run to signal the ddns process after a change
         #[arg(long, default_value = "docker kill --signal SIGUSR1 cf_ddns")]
         signal_command: String,
+
+        /// Only react to address changes on this interface. When omitted, every
+        /// interface is considered (backward-compatible default).
+        #[arg(long)]
+        interface: Option<String>,
     },
 }
 
@@ -54,7 +59,8 @@ async fn main() -> Result<()> {
         Command::Ipv6 {
             output_path,
             signal_command,
-        } => run_ipv6_mode(output_path, signal_command).await?,
+            interface,
+        } => run_ipv6_mode(output_path, signal_command, interface).await?,
     }
 
     Ok(())

@@ -8,7 +8,7 @@ The binary has two subcommands:
 
 ```bash
 cf-ddns ddns --config config.json   # run the DDNS update loop
-cf-ddns ipv6 --output-path <path>   # monitor IPv6 address changes on the host
+cf-ddns ipv6 --output-path <path> [--interface <name>]   # monitor IPv6 address changes on the host
 ```
 
 ### `ddns`
@@ -25,13 +25,24 @@ The config file path can also be supplied via the `CFDNS_CONFIG_FILE` environmen
 
 Intended to run as a systemd service directly on the host (see [Deployment](#deployment) below). It:
 
-1. Writes the current contents of `/proc/net/if_inet6` to `--output-path` on startup
-2. Opens a netlink socket and subscribes to IPv6 address change notifications from the kernel
-3. On every notification, rewrites the output file and runs `--signal-command` to wake the `ddns` process
+1. Opens a netlink socket and subscribes to IPv6 address change notifications from the kernel
+2. Writes the current contents of `/proc/net/if_inet6` to `--output-path` (the baseline the ddns process reads on its first tick) without signalling, so a change during startup is still caught
+3. On each notification, recalculates the **usable global IPv6 address** for the relevant interface and only rewrites the output file and runs `--signal-command` when that address actually changes
+
+A netlink notification alone never wakes the `ddns` process: benign notifications such as unchanged re-announcements of the same address, link-local events on other interfaces (for example Docker veths), and temporary/tentative/deprecated address refreshes are ignored.
+
+The usable address is selected using the same rules as `ddns` (see the `interface` field above): temporary, deprecated, tentative, and DAD-failed addresses are excluded, and — when `--interface` is set — only that interface is considered.
+
+Behaviour regarding address availability:
+
+- Signals when the usable address **changes**, or when a usable address **becomes available** after having been absent.
+- Does **not** signal when the selected address is unchanged, and does **not** signal merely because the usable address is temporarily absent (this avoids waking `ddns` to update to a non-existent address).
 
 ```
 Options:
   --output-path <PATH>        Path to write the if_inet6 file to
+  --interface <NAME>          Only react to address changes on this interface
+                              [default: all interfaces (backward-compatible)]
   --signal-command <COMMAND>  Command to signal the ddns process
                               [default: "docker kill --signal SIGUSR1 cf_ddns"]
 ```
@@ -144,6 +155,8 @@ just enable    # enables and starts the service
 ```
 
 The service writes the if_inet6 data to `/run/cf-ddns/if_inet6` (the directory is managed automatically by systemd's `RuntimeDirectory`). On every IPv6 address change it runs `docker kill --signal SIGUSR1 cf_ddns` to wake the container immediately.
+
+The unit passes `--interface enp7s0` so that only changes to your public-facing interface wake the container; notifications for other interfaces (for example Docker veths) and unchanged re-announcements of the same `enp7s0` address are ignored. If your public interface has a different name, edit `--interface` in `cf-ddns-ipv6.service` accordingly and run `just install` again.
 
 To use a different signal command, edit `cf-ddns-ipv6.service` and run `just install` again.
 

@@ -8,6 +8,7 @@ Wants=network-online.target
 Type=simple
 ExecStart=/usr/local/bin/cf-ddns ipv6 \
     --output-path /run/cf-ddns/if_inet6 \
+    --interface enp7s0 \
     --signal-command "docker kill --signal SIGUSR1 cf_ddns"
 Restart=on-failure
 RestartSec=5s
