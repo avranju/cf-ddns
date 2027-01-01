@@ -25,13 +25,13 @@ The config file path can also be supplied via the `CFDNS_CONFIG_FILE` environmen
 
 Intended to run as a systemd service directly on the host (see [Deployment](#deployment) below). It:
 
-1. Opens a netlink socket and subscribes to IPv6 address change notifications from the kernel
-2. Writes the current contents of `/proc/net/if_inet6` to `--output-path` (the baseline the ddns process reads on its first tick) without signalling, so a change during startup is still caught
-3. On each notification, recalculates the **usable global IPv6 address** for the relevant interface and only rewrites the output file and runs `--signal-command` when that address actually changes
+1. Opens a netlink socket and subscribes to IPv6 address, route, and policy-rule notifications from the kernel (plus link and nexthop notifications when `--interface` is omitted, so carrier, nexthop, default-route, and policy-rule failover are detected immediately)
+2. Queries host IPv6 addresses via rtnetlink (`RTM_GETLINK`/`RTM_GETADDR`), runs a source-aware kernel FIB lookup (`RTM_GETROUTE` from each candidate address) so policy routing tables and source-specific reject/unreachable routes are respected (plus a main-table `RTM_GETROUTE`/`RTM_GETNEXTHOP` pass when `--interface` is omitted), filters out non-public/unusable addresses, ranks them by routability, egress route priority, and longest remaining preferred lifetime (then valid lifetime and assignment recency), and writes them in `/proc/net/if_inet6` format to `--output-path` with the preferred addresses first (only including `--interface` when set, so the container always uses the same interface) without signalling, so a change during startup is still caught
+3. On each notification, recalculates the **preferred usable global IPv6 address** for the relevant interface and only rewrites the output file and runs `--signal-command` when that address actually changes
 
 A netlink notification alone never wakes the `ddns` process: benign notifications such as unchanged re-announcements of the same address, link-local events on other interfaces (for example Docker veths), and temporary/tentative/deprecated address refreshes are ignored.
 
-The usable address is selected using the same rules as `ddns` (see the `interface` field above): temporary, deprecated, tentative, and DAD-failed addresses are excluded, and — when `--interface` is set — only that interface is considered.
+The usable address is selected using the same rules as `ddns` (see the `interface` field above): non-public ranges (such as ULA `fc00::/7` and documentation prefixes like `2001:db8::/32`), temporary, deprecated (including `preferred_lft == 0`), tentative, and DAD-failed addresses are excluded. When `--interface` is set, only that interface is considered and written to `--output-path` (keeping the monitor and container aligned even if the container omits `interface`); otherwise the public-facing IPv6 default-route interface is selected before ranking addresses by longest remaining preferred lifetime (breaking ties by valid lifetime and most recent assignment).
 
 Behaviour regarding address availability:
 
@@ -85,7 +85,7 @@ Options:
 | Field | Default | Description |
 |---|---|---|
 | `poll_interval_secs` | `300` | How often to check for IP changes |
-| `interface` | *(first usable global address found)* | Network interface to read the IPv6 address from. Temporary, deprecated, tentative, and DAD-failed addresses are excluded. |
+| `interface` | *(preferred usable global address across all interfaces)* | Network interface to read the IPv6 address from. Temporary, deprecated, tentative, and DAD-failed addresses are excluded; when multiple usable global addresses exist, the one with the longest remaining lifetime / most recent assignment is chosen. |
 | `if_inet6_path` | `/proc/net/if_inet6` | Path to read interface IPv6 addresses from. Override this when running in Docker (see [Deployment](#deployment)) |
 
 ### `cloudflare`

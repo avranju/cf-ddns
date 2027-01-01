@@ -25,7 +25,7 @@ pub struct Config {
     #[serde(default = "default_poll_interval")]
     pub poll_interval_secs: u64,
     /// Optional network interface name to get IPv6 address from.
-    /// If not specified, uses the first usable global IPv6 address found.
+    /// If not specified, selects the preferred usable global IPv6 address across all interfaces.
     pub interface: Option<String>,
     /// Path to read the if_inet6 file from. Defaults to /proc/net/if_inet6.
     /// Override when the file is volume-mounted into the container at a different path.
