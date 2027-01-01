@@ -201,41 +201,35 @@ pub async fn run_once(
     unifi_client: Option<&HttpClient>,
     unifi_cache: &mut HashMap<String, Ipv6Addr>,
 ) -> Result<()> {
-    // Get current public IPv6 from local network interfaces
+    // Get current public IPv6 from local network interfaces. Without a local
+    // address there is nothing to publish, so this aborts the run.
     let ip = find_local_ipv6(&config.if_inet6_path, config.interface.as_deref())?;
 
-    // Update Cloudflare DNS records for each zone
+    // Update Cloudflare DNS records for each zone.
+    //
+    // Every record is synced independently. A failure — expired or revoked
+    // credential, deleted record, transient API error — is logged and skipped
+    // so it cannot block the remaining records or zones in this run.
+    let total_records: usize = config.cloudflare.iter().map(|z| z.records.len()).sum();
+    let mut failed_records = 0usize;
+
     for (zone_config, cf_client) in config.cloudflare.iter().zip(cf_clients.iter()) {
         for record in &zone_config.records {
-            let record_id = &record.record_id;
-
-            // Get current Cloudflare record IP (from cache if available)
-            let record_ip = if let Some(cached_ip) = cf_cache.get(record_id) {
-                tracing::debug!(
-                    "Using cached Cloudflare IP for {}: {cached_ip}",
-                    record.domain_name
-                );
-                *cached_ip
-            } else {
-                let ip = find_cf_record_ip(cf_client, &zone_config.zone_id, record_id).await?;
-                tracing::debug!(
-                    "Retrieved Cloudflare IP from API for {}: {ip}",
-                    record.domain_name
-                );
-                cf_cache.insert(record_id.clone(), ip);
-                ip
-            };
-
-            if ip != record_ip {
-                update_cf_record(zone_config, record, cf_client, ip, cf_cache).await?;
-                tracing::info!("Updated Cloudflare IP for {} to {ip}", record.domain_name);
-            } else {
-                tracing::info!(
-                    "Cloudflare IP {ip} for {} has not changed",
-                    record.domain_name
+            if let Err(e) = sync_cf_record(zone_config, record, cf_client, ip, cf_cache).await {
+                failed_records += 1;
+                tracing::error!(
+                    "Failed to update Cloudflare record for {} (zone {}): {e}",
+                    record.domain_name,
+                    zone_config.zone_id
                 );
             }
         }
+    }
+
+    if failed_records > 0 {
+        tracing::error!(
+            "{failed_records} of {total_records} Cloudflare record(s) failed to update this run"
+        );
     }
 
     // Update UniFi address lists if configured
@@ -282,6 +276,47 @@ pub async fn run_once(
 // ---------------------------------------------------------------------------
 // Cloudflare helpers
 // ---------------------------------------------------------------------------
+
+/// Sync a single Cloudflare AAAA record to `ip`.
+///
+/// Returns the error to the caller rather than propagating it, so that one
+/// unhealthy record cannot prevent the remaining records from being synced.
+async fn sync_cf_record(
+    zone_config: &CloudflareZoneConfig,
+    record: &RecordConfig,
+    client: &CfClient,
+    ip: Ipv6Addr,
+    cf_cache: &mut HashMap<String, Ipv6Addr>,
+) -> Result<()> {
+    // Get current Cloudflare record IP (from cache if available)
+    let record_ip = if let Some(cached_ip) = cf_cache.get(&record.record_id) {
+        tracing::debug!(
+            "Using cached Cloudflare IP for {}: {cached_ip}",
+            record.domain_name
+        );
+        *cached_ip
+    } else {
+        let remote_ip = find_cf_record_ip(client, &zone_config.zone_id, &record.record_id).await?;
+        tracing::debug!(
+            "Retrieved Cloudflare IP from API for {}: {remote_ip}",
+            record.domain_name
+        );
+        cf_cache.insert(record.record_id.clone(), remote_ip);
+        remote_ip
+    };
+
+    if ip != record_ip {
+        update_cf_record(zone_config, record, client, ip, cf_cache).await?;
+        tracing::info!("Updated Cloudflare IP for {} to {ip}", record.domain_name);
+    } else {
+        tracing::info!(
+            "Cloudflare IP {ip} for {} has not changed",
+            record.domain_name
+        );
+    }
+
+    Ok(())
+}
 
 async fn find_cf_record_ip(
     client: &CfClient,
